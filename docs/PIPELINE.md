@@ -1,6 +1,6 @@
 # Cycle Data Pipeline
 
-Unified pipeline for generating per-cycle site-combined data CSVs, data dictionaries, patient statistics, and optional S3 upload.
+Unified pipeline for generating per-cycle site-combined data CSVs, data dictionaries, patient statistics, a cumulative subject registry, and optional S3 upload.
 
 ## Prerequisites
 
@@ -30,7 +30,7 @@ Or run the Go binary directly (skips S3 prompt):
 
 ### What Happens
 
-1. **Infrastructure** — Creates `cycle3_jul2026/` with `data/`, `data_dicts/`, and `stats/` subdirectories, plus the shared master `data_dicts/` at repo root if it does not exist.
+1. **Infrastructure** — Creates `cycle3_jul2026/` with `data/`, `data_dicts/`, `stats/`, and `subjects/` subdirectories, plus the shared master `data_dicts/` at repo root if it does not exist.
 
 2. **Database selection** — Lists MongoDB databases matching `*-data` and prompts you to pick one (e.g. `2026-JUL-data`). Pass `--db 2026-JUL-data` to skip the prompt.
 
@@ -45,13 +45,18 @@ Or run the Go binary directly (skips S3 prompt):
    - `patients_per_structure.csv` — unique patients per data structure
    - `patients_per_structure_per_site.csv` — unique patients per structure per site
 
-5. **Data dictionaries** — For each data structure CSV:
+5. **Subject registry** — Scans the cycle `data/` CSVs and merges unique patients into a site-first JSON registry:
+   - `cycle3_jul2026/subjects/subject_registry.json` — snapshot for this cycle
+   - `subject_registry.json` at repo root — canonical cumulative copy
+   Existing patients are kept; new `subjectkey`s are added. Pass `--previous-registry` to seed from another cycle's snapshot instead of the root file.
+
+6. **Data dictionaries** — For each data structure CSV:
    - Copies from shared master `data_dicts/` if already cached
    - Otherwise fetches from NDA API and saves to both shared master and cycle `data_dicts/`
 
-6. **Summary** — Prints counts of CSVs created, skipped, errors, and patient totals.
+7. **Summary** — Prints counts of CSVs created, skipped, errors, patient totals, and registry size.
 
-7. **S3 upload (optional)** — `run_cycle.sh` prompts to sync the cycle directory to S3.
+8. **S3 upload (optional)** — `run_cycle.sh` prompts to sync the cycle directory to S3 (includes `subjects/`).
 
 ## Directory Layout
 
@@ -63,11 +68,14 @@ cycle3_jul2026/
 ├── data_dicts/            # dictionary CSVs for this cycle
 │   ├── aces01_dict.csv
 │   └── ...
-└── stats/                 # patient/structure counts
-    ├── cycle_summary.csv
-    ├── patients_per_structure.csv
-    └── patients_per_structure_per_site.csv
+├── stats/                 # patient/structure counts
+│   ├── cycle_summary.csv
+│   ├── patients_per_structure.csv
+│   └── patients_per_structure_per_site.csv
+└── subjects/
+    └── subject_registry.json
 
+subject_registry.json      # canonical cumulative registry (repo root)
 data_dicts/                # shared master dictionary cache (repo root, not uploaded alone)
 ├── aces01_dict.csv
 └── ...
@@ -104,6 +112,62 @@ Stats are computed during data gathering (single Mongo pass):
 - **Per structure per site** — unique `subjectkey` for each structure + site combination
 - Rows with empty `subjectkey` are excluded from counts
 
+## Subject Registry
+
+The registry is a cumulative, site-first JSON index of unique patients (`subjectkey`) with `src_subject_id` and the data structures they appear in.
+
+```json
+{
+  "total_patients": 9515,
+  "total_site_enrollments": 9519,
+  "multi_site_patients": 4,
+  "generated_at": "2026-09-03T21:00:00Z",
+  "source": "cycle3_jul2026/data",
+  "sites": {
+    "JASPer": {
+      "patient_count": 3034,
+      "subjects": {
+        "NDAR_INVPV064APB": {
+          "src_subject_id": "903667",
+          "structures": ["cde_dsm5crossad01", "cde_phq901"],
+          "other_sites": []
+        }
+      }
+    }
+  }
+}
+```
+
+`total_patients` is the count of **unique `subjectkey` values** across all sites. The same GUID may be listed under more than one site (with that site's `src_subject_id`); `patient_count` is per-site and `total_site_enrollments` is the sum of those. `multi_site_patients` is how many GUIDs appear at two or more sites. Each enrollment also has `other_sites`: a sorted list of the other site names that share that GUID (`[]` when the GUID is only at this site). This list is recomputed on every save and is not used as merge input. Do not sum `patient_count` if you need unique patients — use `total_patients`.
+
+Merge rules:
+
+- New `subjectkey` at a site is inserted under that site (empty site → `(unknown)`). The same GUID can appear at multiple sites.
+- Existing key at the **same** site unions `structures` and fills a missing `src_subject_id`
+- Patients are never deleted
+
+To bootstrap from existing cycle CSVs without MongoDB:
+
+```bash
+./update_subject_index \
+  --data-dir cycle3_jul2026/data \
+  --registry subject_registry.json \
+  --cycle-output cycle3_jul2026/subjects/subject_registry.json
+```
+
+Later cycles can pass `--previous-registry cycle3_jul2026/subjects/subject_registry.json` (equivalent to using the root file when they match).
+
+## Splitting QA errors by site
+
+```bash
+./split_qa_by_site \
+  --qa qa/cycle3.csv \
+  --registry subject_registry.json \
+  --output-dir qa/cycle3
+```
+
+Rows are labeled using `SUBMITTED_SUBJECTKEY`. If that GUID is registered at more than one site, `SUBMITTED_SRC_SUBJECT_ID` is used to pick the matching site enrollment. If the GUID is unknown, `SUBMITTED_SRC_SUBJECT_ID` is used only when that src ID maps to exactly one site. Flipped GUID/src-id duplicate pairs are collapsed. Unmatched rows go to `unknown.csv`. This tool is not part of the S3 cycle upload.
+
 ## CLI Reference
 
 ### Required flags
@@ -124,6 +188,9 @@ Stats are computed during data gathering (single Mongo pass):
 | `--base-dir DIR` | Output base directory (default: `.`) |
 | `--force-dicts` | Re-fetch dictionaries even if in shared cache |
 | `--skip-dicts` | Skip dictionary fetch phase |
+| `--registry FILE` | Canonical subject registry JSON (default: `subject_registry.json`) |
+| `--previous-registry FILE` | Registry to merge into (default: `--registry` if it exists) |
+| `--skip-registry` | Skip subject registry generation |
 | `--yes-s3` | Upload to S3 without prompting (`run_cycle.sh` only) |
 
 ### Environment variables
@@ -157,7 +224,7 @@ aws s3 sync "${CYCLE_DIR}/" "s3://${S3_BUCKET}/${CYCLE_DIR}/" \
   --exclude ".DS_Store" --exclude "*.tmp"
 ```
 
-This uploads `data/`, `data_dicts/`, and `stats/`.
+This uploads `data/`, `data_dicts/`, `stats/`, and `subjects/`.
 
 ### 4. Sync individual subdirectories (optional)
 
@@ -165,6 +232,7 @@ This uploads `data/`, `data_dicts/`, and `stats/`.
 aws s3 sync "${CYCLE_DIR}/data/" "s3://${S3_BUCKET}/${CYCLE_DIR}/data/"
 aws s3 sync "${CYCLE_DIR}/data_dicts/" "s3://${S3_BUCKET}/${CYCLE_DIR}/data_dicts/"
 aws s3 sync "${CYCLE_DIR}/stats/" "s3://${S3_BUCKET}/${CYCLE_DIR}/stats/"
+aws s3 sync "${CYCLE_DIR}/subjects/" "s3://${S3_BUCKET}/${CYCLE_DIR}/subjects/"
 ```
 
 ### 5. Preview without uploading
@@ -188,6 +256,7 @@ Re-running the same cycle command is safe:
 - Directories are reused if they already exist
 - Data CSVs are regenerated from MongoDB (overwritten)
 - Stats CSVs are overwritten
+- Subject registry is merged into the previous/canonical file (new patients added; existing kept)
 - Dictionaries are copied from shared cache unless `--force-dicts` is passed
 - S3 sync only uploads changed files
 

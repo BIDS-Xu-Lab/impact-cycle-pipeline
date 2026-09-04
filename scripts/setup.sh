@@ -12,6 +12,8 @@ go build -o append_ppsn_data append_ppsn_data.go
 go build -o generate_latest_site_data generate_latest_site_data.go
 go build -o fetch_data_dicts fetch_data_dicts.go
 go build -o cycle_pipeline cycle_pipeline.go
+go build -o update_subject_index update_subject_index.go
+go build -o split_qa_by_site split_qa_by_site.go
 
 echo ""
 echo "Setup complete!"
@@ -19,6 +21,8 @@ echo ""
 echo "Available commands:"
 echo "  ./run_cycle.sh            - Run full cycle pipeline (recommended)"
 echo "  ./cycle_pipeline          - Run cycle pipeline directly (Go binary)"
+echo "  ./update_subject_index    - Build or merge the subject registry from cycle CSVs"
+echo "  ./split_qa_by_site        - Split a QA error CSV into per-site files"
 echo "  ./generate_csvs           - Generate CSV files with headers from API"
 echo "  ./test_mongo_connection   - Test MongoDB connection"
 echo "  ./populate_csvs           - Populate CSVs with data from MongoDB"

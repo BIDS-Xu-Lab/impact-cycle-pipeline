@@ -19,6 +19,8 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+
+	"data_scripts/internal/subjectregistry"
 )
 
 const (
@@ -84,28 +86,38 @@ func (s *patientStats) record(structure, site, subjectKey string) {
 }
 
 type pipelineConfig struct {
-	cycle      int
-	month      string
-	year       int
-	mongoURI   string
-	mappings   string
-	baseDir    string
-	dbName     string
-	forceDicts bool
-	skipDicts  bool
+	cycle            int
+	month            string
+	year             int
+	mongoURI         string
+	mappings         string
+	baseDir          string
+	dbName           string
+	forceDicts       bool
+	skipDicts        bool
+	registry         string
+	previousRegistry string
+	skipRegistry     bool
 }
 
 type pipelineResult struct {
-	cycleDir      string
-	mongoDatabase string
-	csvCreated    int
-	csvSkipped    int
-	csvErrors     int
-	siteWarnings  int
-	dictsFetched  int
-	dictsCopied   int
-	dictErrors    int
-	stats         *patientStats
+	cycleDir            string
+	mongoDatabase       string
+	csvCreated          int
+	csvSkipped          int
+	csvErrors           int
+	siteWarnings        int
+	dictsFetched        int
+	dictsCopied         int
+	dictErrors          int
+	stats               *patientStats
+	registryPath        string
+	rootRegistryPath    string
+	registryPatients    int
+	registrySites       int
+	registryAdded       int
+	registryEnrollments int
+	registryMultiSite   int
 }
 
 func main() {
@@ -120,13 +132,14 @@ func main() {
 	dataDir := filepath.Join(cycleDir, "data")
 	cycleDictsDir := filepath.Join(cycleDir, "data_dicts")
 	statsDir := filepath.Join(cycleDir, "stats")
+	subjectsDir := filepath.Join(cycleDir, "subjects")
 
 	fmt.Println("Cycle Data Pipeline")
 	fmt.Println(strings.Repeat("=", 60))
 	fmt.Printf("Cycle directory: %s\n\n", cycleDir)
 
 	fmt.Println("Phase 1: Creating infrastructure...")
-	for _, dir := range []string{dataDir, cycleDictsDir, statsDir, sharedDictsDir} {
+	for _, dir := range []string{dataDir, cycleDictsDir, statsDir, subjectsDir, sharedDictsDir} {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			log.Fatalf("Failed to create directory %s: %v", dir, err)
 		}
@@ -224,6 +237,20 @@ func main() {
 	}
 	fmt.Printf("\n  Stats written to %s/\n", statsDir)
 
+	if !cfg.skipRegistry {
+		fmt.Println("\nUpdating subject registry...")
+		cycleRegistryPath := filepath.Join(subjectsDir, "subject_registry.json")
+		if err := updateSubjectRegistry(cfg, dataDir, cycleRegistryPath, result); err != nil {
+			log.Fatalf("Failed to update subject registry: %v", err)
+		}
+		fmt.Printf("  Registry written to %s\n", cycleRegistryPath)
+		if result.rootRegistryPath != "" && result.rootRegistryPath != cycleRegistryPath {
+			fmt.Printf("  Canonical copy: %s\n", result.rootRegistryPath)
+		}
+	} else {
+		fmt.Println("\nSubject registry: skipped (--skip-registry)")
+	}
+
 	if !cfg.skipDicts {
 		fmt.Println("\nPhase 3: Fetching data dictionaries...")
 		fetched, copied, dictErrors := fetchDictionaries(dataDir, sharedDictsDir, cycleDictsDir, cfg.forceDicts)
@@ -253,6 +280,9 @@ func parseFlags() (*pipelineConfig, error) {
 	flag.StringVar(&cfg.dbName, "db", "", "MongoDB database name (skip interactive picker)")
 	flag.BoolVar(&cfg.forceDicts, "force-dicts", false, "Re-fetch dictionaries even if in shared store")
 	flag.BoolVar(&cfg.skipDicts, "skip-dicts", false, "Skip dictionary fetch phase")
+	flag.StringVar(&cfg.registry, "registry", "subject_registry.json", "Canonical subject registry JSON path")
+	flag.StringVar(&cfg.previousRegistry, "previous-registry", "", "Existing registry to merge into (default: --registry if it exists)")
+	flag.BoolVar(&cfg.skipRegistry, "skip-registry", false, "Skip subject registry generation")
 
 	flag.Parse()
 
@@ -731,6 +761,21 @@ func printSummary(result *pipelineResult) {
 	if result.stats.emptySubjectKeyRows > 0 {
 		fmt.Printf("    Rows w/o subjectkey: %d (excluded from counts)\n", result.stats.emptySubjectKeyRows)
 	}
+	if result.registryPath != "" {
+		fmt.Println()
+		fmt.Println("  Subject registry:")
+		fmt.Printf("    Cycle file:          %s\n", result.registryPath)
+		if result.rootRegistryPath != "" && result.rootRegistryPath != result.registryPath {
+			fmt.Printf("    Canonical file:      %s\n", result.rootRegistryPath)
+		}
+		fmt.Printf("    Sites:               %d\n", result.registrySites)
+		fmt.Printf("    Unique patients:     %d\n", result.registryPatients)
+		fmt.Printf("    Site enrollments:    %d\n", result.registryEnrollments)
+		if result.registryMultiSite > 0 {
+			fmt.Printf("    Multi-site GUIDs:    %d\n", result.registryMultiSite)
+		}
+		fmt.Printf("    Newly added:         %d\n", result.registryAdded)
+	}
 	fmt.Println()
 	fmt.Println("  Data dictionaries:")
 	fmt.Printf("    Fetched from API:    %d\n", result.dictsFetched)
@@ -738,6 +783,50 @@ func printSummary(result *pipelineResult) {
 	fmt.Printf("    Errors:              %d\n", result.dictErrors)
 	fmt.Println()
 	fmt.Println("Cycle data pipeline complete!")
+}
+
+func updateSubjectRegistry(cfg *pipelineConfig, dataDir, cycleRegistryPath string, result *pipelineResult) error {
+	previousPath, err := subjectregistry.ResolvePrevious(cfg.previousRegistry, cfg.registry)
+	if err != nil {
+		return err
+	}
+
+	reg := subjectregistry.New()
+	if previousPath != "" {
+		loaded, err := subjectregistry.Load(previousPath)
+		if err != nil {
+			return err
+		}
+		reg = loaded
+		fmt.Printf("  Loaded previous registry: %s (%d patients)\n", previousPath, reg.TotalPatients)
+	} else {
+		fmt.Println("  No previous registry found; starting empty")
+	}
+
+	stats, err := subjectregistry.ScanDataDir(reg, dataDir)
+	if err != nil {
+		return err
+	}
+
+	reg.Source = dataDir
+	reg.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+
+	paths := []string{cycleRegistryPath}
+	if strings.TrimSpace(cfg.registry) != "" {
+		paths = append(paths, cfg.registry)
+	}
+	if err := subjectregistry.SaveCopies(reg, paths...); err != nil {
+		return err
+	}
+
+	result.registryPath = cycleRegistryPath
+	result.rootRegistryPath = cfg.registry
+	result.registryPatients = reg.TotalPatients
+	result.registrySites = len(reg.Sites)
+	result.registryAdded = stats.Added
+	result.registryEnrollments = reg.TotalSiteEnrollments
+	result.registryMultiSite = reg.MultiSitePatients
+	return nil
 }
 
 func collectKeysFromDoc(doc bson.M, headerKeys map[string]bool) {
